@@ -85,7 +85,8 @@ async function main() {
       + '(in an app’s built-in browser, use its “Open in browser” option). Private windows may not work.';
     return;
   }
-  const reg = await navigator.serviceWorker.register(ROOT + 'sw.js', { scope: ROOT });
+  // ?v= changes with the worker's content, so a copy cached by the CDN in front of the site is never reused
+  const reg = await navigator.serviceWorker.register(ROOT + 'sw.js?v=0fab95121fd3', { scope: ROOT });
   await navigator.serviceWorker.ready;
   if (new URLSearchParams(location.search).has('lock')) {
     await idbDo('readwrite', s => s.delete('k')).catch(() => {});
