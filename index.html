@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#000000">
+<title>Glory of Generals</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 16px system-ui, -apple-system, sans-serif; }
+  main { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
+  form { display: flex; flex-direction: column; gap: 12px; width: min(320px, 100%); }
+  input, button { font: inherit; padding: 12px; border-radius: 8px; border: 1px solid #444; background: #111; color: #eee; }
+  button { background: #2d4a2d; border-color: #3f6a3f; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  #msg { min-height: 1.4em; color: #e99; font-size: 14px; }
+  #note { max-width: 420px; text-align: center; line-height: 1.5; }
+</style>
+</head>
+<body>
+<main>
+  <form id="f" hidden>
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+    <button id="go">Open</button>
+    <div id="msg" role="status"></div>
+  </form>
+  <p id="note"></p>
+</main>
+<script>
+'use strict';
+// Password page (see tools/deploy/README.md). The password is not stored here: it derives the key
+// that decrypts the game's files, and a wrong one fails to decrypt x/index.
+const SALT = 'pzU9szID7c81mB4gxGzS8A==', ITER = 600000, ROOT = './';
+const $ = id => document.getElementById(id);
+
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('gate', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('keys');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function idbDo(mode, fn) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const q = fn(db.transaction('keys', mode).objectStore('keys'));
+    q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+  });
+}
+
+async function derive(pw) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  const salt = Uint8Array.from(atob(SALT), c => c.charCodeAt(0));
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: ITER }, base, 512);
+  return crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['decrypt']);
+}
+async function check(key) {
+  const r = await fetch(ROOT + 'x/index', { cache: 'no-cache' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const buf = new Uint8Array(await r.arrayBuffer());
+  await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12));
+}
+function whenControlled() {
+  if (navigator.serviceWorker.controller) return Promise.resolve();
+  return new Promise(res => {
+    navigator.serviceWorker.addEventListener('controllerchange', res, { once: true });
+    setTimeout(res, 3000);
+  });
+}
+// reload into the game, at most once per 10 s, so a page that keeps coming back cannot loop
+function enter() {
+  const t = Number(sessionStorage.getItem('gate-reload')) || 0;
+  if (Date.now() - t < 10000) return false;
+  sessionStorage.setItem('gate-reload', String(Date.now()));
+  location.reload();
+  return true;
+}
+
+async function main() {
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  if (location.protocol === 'http:' && !local) { location.replace('https:' + location.href.slice(5)); return; }
+  if (!('serviceWorker' in navigator) || !window.crypto || !crypto.subtle || !window.indexedDB) {
+    $('note').textContent = 'This browser cannot open the game. Open the link in Safari, Chrome, Edge or Firefox '
+      + '(in an app’s built-in browser, use its “Open in browser” option). Private windows may not work.';
+    return;
+  }
+  const reg = await navigator.serviceWorker.register(ROOT + 'sw.js', { scope: ROOT });
+  await navigator.serviceWorker.ready;
+  if (new URLSearchParams(location.search).has('lock')) {
+    await idbDo('readwrite', s => s.delete('k')).catch(() => {});
+    history.replaceState(null, '', location.pathname);
+  }
+  const saved = await idbDo('readonly', s => s.get('k')).catch(() => null);
+  if (saved && saved.salt === SALT) {
+    try {
+      await check(saved.key);
+      await whenControlled();
+      if (enter()) return;
+    } catch (err) {
+      if (err && err.name === 'OperationError') await idbDo('readwrite', s => s.delete('k')).catch(() => {});
+      else $('msg').textContent = 'Could not reach the site (' + err.message + '). Check the connection and reload.';
+    }
+  }
+  $('f').hidden = false;
+  $('pw').focus();
+  $('f').onsubmit = async e => {
+    e.preventDefault();
+    $('go').disabled = true;
+    $('msg').textContent = 'Checking…';
+    try {
+      const key = await derive($('pw').value);
+      await check(key);
+      await idbDo('readwrite', s => s.put({ salt: SALT, key }, 'k'));
+      (navigator.serviceWorker.controller || reg.active)?.postMessage('keys');
+      await whenControlled();
+      sessionStorage.removeItem('gate-reload');
+      enter();
+    } catch (err) {
+      $('msg').textContent = err && err.name === 'OperationError' ? 'Wrong password.' : 'Could not check the password: ' + err.message;
+      $('go').disabled = false;
+    }
+  };
+}
+main().catch(err => { $('note').textContent = 'Error: ' + (err && err.message || err); });
+</script>
+</body>
+</html>
