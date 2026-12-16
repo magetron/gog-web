@@ -19,6 +19,9 @@
   button:disabled { opacity: .6; cursor: default; }
   #msg { min-height: 1.4em; color: #e99; font-size: 14px; }
   #note { max-width: 420px; text-align: center; line-height: 1.5; }
+  #fail { max-width: 420px; text-align: center; line-height: 1.5; display: flex; flex-direction: column; gap: 14px; align-items: center; }
+  #fail small { color: #888; font-size: 12px; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -30,6 +33,11 @@
     <div id="msg" role="status"></div>
   </form>
   <p id="note"></p>
+  <div id="fail" hidden>
+    <div id="failText"></div>
+    <button id="retry" type="button">Try again</button>
+    <small id="failDetail"></small>
+  </div>
 </main>
 <script>
 'use strict';
@@ -81,6 +89,35 @@ function enter() {
   return true;
 }
 
+// ?v= changes with the worker's content, so a copy cached by the CDN in front of the site is never reused.
+// A dropped connection (mobile data, a switch between networks) makes the download fail with Chrome's
+// "An unknown error occurred when fetching the script": try three times, then use a worker this
+// browser already has from an earlier visit.
+async function registerWorker() {
+  let last;
+  for (const wait of [0, 1500, 4000]) {
+    if (wait) await new Promise(r => setTimeout(r, wait));
+    try { return await navigator.serviceWorker.register(ROOT + 'sw.js?v=0fab95121fd3', { scope: ROOT }); }
+    catch (err) { last = err; }
+  }
+  const old = await navigator.serviceWorker.getRegistration(ROOT).catch(() => null);
+  if (old && old.active) return old;
+  throw last;
+}
+
+function showFailure(err) {
+  const inApp = /MicroMessenger|WeChat|FBAN|FBAV|Instagram|Line\/|; wv\)/i.test(navigator.userAgent);
+  $('f').hidden = true;
+  $('failText').textContent = inApp
+    ? 'This app’s built-in browser could not set up the game. Open the link in your phone’s browser instead '
+      + '(WeChat: ⋯ at the top right, then Open in Browser).'
+    : 'The game could not finish setting up in this browser, usually because the connection dropped. '
+      + 'Check the connection and try again. If you opened the link inside an app (WeChat, WhatsApp, Telegram…), '
+      + 'use its “Open in browser” option.';
+  $('failDetail').textContent = 'Details: ' + (err && err.message || err);
+  $('fail').hidden = false;
+}
+
 async function main() {
   const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
   if (location.protocol === 'http:' && !local) { location.replace('https:' + location.href.slice(5)); return; }
@@ -89,8 +126,7 @@ async function main() {
       + '(in an app’s built-in browser, use its “Open in browser” option). Private windows may not work.';
     return;
   }
-  // ?v= changes with the worker's content, so a copy cached by the CDN in front of the site is never reused
-  const reg = await navigator.serviceWorker.register(ROOT + 'sw.js?v=0fab95121fd3', { scope: ROOT });
+  const reg = await registerWorker();
   await navigator.serviceWorker.ready;
   if (new URLSearchParams(location.search).has('lock')) {
     await idbDo('readwrite', s => s.delete('k')).catch(() => {});
@@ -127,7 +163,8 @@ async function main() {
     }
   };
 }
-main().catch(err => { $('note').textContent = 'Error: ' + (err && err.message || err); });
+$('retry').onclick = () => location.reload();
+main().catch(showFailure);
 </script>
 </body>
 </html>
