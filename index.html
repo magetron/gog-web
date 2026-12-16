@@ -61,11 +61,21 @@ async function idbDo(mode, fn) {
   });
 }
 
+// The key is saved as plain bytes, not as a CryptoKey: bytes read back the same anywhere, while a saved
+// CryptoKey has to be rebuilt by the browser inside the worker (Safari was not opening the game; unconfirmed
+// whether this step was the cause).
 async function derive(pw) {
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
   const salt = Uint8Array.from(atob(SALT), c => c.charCodeAt(0));
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: ITER }, base, 512);
-  return crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['decrypt']);
+  return bits.slice(0, 32);
+}
+const aesKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+// what was typed, then the same without spaces at the ends and with any dash as "-" (phone keyboards and
+// pasting add those), then in lower case (a phone may capitalise the first letter)
+function candidates(typed) {
+  const tidy = typed.normalize('NFKC').trim().replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, '-');
+  return [...new Set([typed, tidy, tidy.toLowerCase()])].filter(Boolean);
 }
 async function check(key) {
   const r = await fetch(ROOT + 'x/index', { cache: 'no-cache' });
@@ -97,12 +107,33 @@ async function registerWorker() {
   let last;
   for (const wait of [0, 1500, 4000]) {
     if (wait) await new Promise(r => setTimeout(r, wait));
-    try { return await navigator.serviceWorker.register(ROOT + 'sw.js?v=0fab95121fd3', { scope: ROOT }); }
+    try { return await navigator.serviceWorker.register(ROOT + 'sw.js?v=4e0d876a3cb5', { scope: ROOT }); }
     catch (err) { last = err; }
   }
   const old = await navigator.serviceWorker.getRegistration(ROOT).catch(() => null);
   if (old && old.active) return old;
   throw last;
+}
+
+// ask the worker what it sees, for the message shown when the game does not open after a right password
+function workerReport(reg) {
+  const w = navigator.serviceWorker.controller || (reg && reg.active);
+  if (!w) return Promise.resolve('no worker running');
+  return new Promise(res => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = e => res(JSON.stringify(e.data));
+    w.postMessage('status', [ch.port2]);
+    setTimeout(() => res('worker did not answer'), 4000);
+  });
+}
+async function showStuck(reg) {
+  $('f').hidden = true;
+  $('failText').textContent = 'The password is right, but this browser did not open the game after it. '
+    + 'Try again; if it comes back here, send the details below to the person who gave you the link.';
+  $('retry').onclick = () => { sessionStorage.removeItem('gate-reload'); location.reload(); };
+  $('failDetail').textContent = 'Details: controlled ' + !!navigator.serviceWorker.controller + '; worker '
+    + await workerReport(reg) + '; ' + navigator.userAgent;
+  $('fail').hidden = false;
 }
 
 function showFailure(err) {
@@ -133,11 +164,15 @@ async function main() {
     history.replaceState(null, '', location.pathname);
   }
   const saved = await idbDo('readonly', s => s.get('k')).catch(() => null);
-  if (saved && saved.salt === SALT) {
+  // a key saved by an earlier version of this page (a CryptoKey) or for another password is dropped
+  if (saved && !(saved.salt === SALT && saved.raw)) await idbDo('readwrite', s => s.delete('k')).catch(() => {});
+  else if (saved) {
     try {
-      await check(saved.key);
+      await check(await aesKey(saved.raw));
       await whenControlled();
       if (enter()) return;
+      // came straight back here after entering: the worker is not serving the game
+      return showStuck(reg);
     } catch (err) {
       if (err && err.name === 'OperationError') await idbDo('readwrite', s => s.delete('k')).catch(() => {});
       else $('msg').textContent = 'Could not reach the site (' + err.message + '). Check the connection and reload.';
@@ -150,9 +185,13 @@ async function main() {
     $('go').disabled = true;
     $('msg').textContent = 'Checking…';
     try {
-      const key = await derive($('pw').value);
-      await check(key);
-      await idbDo('readwrite', s => s.put({ salt: SALT, key }, 'k'));
+      let raw = null, last;
+      for (const pw of candidates($('pw').value)) {
+        const bits = await derive(pw);
+        try { await check(await aesKey(bits)); raw = bits; break; } catch (err) { last = err; if (!err || err.name !== 'OperationError') break; }
+      }
+      if (!raw) throw last;
+      await idbDo('readwrite', s => s.put({ salt: SALT, raw }, 'k'));
       (navigator.serviceWorker.controller || reg.active)?.postMessage('keys');
       await whenControlled();
       sessionStorage.removeItem('gate-reload');

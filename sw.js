@@ -14,7 +14,10 @@ const BLOBS = 'gate-blobs';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-self.addEventListener('message', e => { if (e.data === 'keys') { key = null; index = null; } });
+self.addEventListener('message', e => {
+  if (e.data === 'keys') { key = null; index = null; }
+  if (e.data === 'status' && e.ports[0]) e.waitUntil(status().then(s => e.ports[0].postMessage(s)));
+});
 
 function idb() {
   return new Promise((res, rej) => {
@@ -33,13 +36,26 @@ async function idbDo(mode, fn) {
 
 let key = null;    // CryptoKey (AES-GCM) once read from IndexedDB
 let index = null;  // Promise<{ [path]: [blobName, gzipped, size] }>
+let keyRead = '', lastError = '';  // for the password page's report
 
+// the password page saves the key as raw bytes (see gate.html)
 async function getKey(fresh) {
   if (!key || fresh) {
-    const v = await idbDo('readonly', s => s.get('k')).catch(() => null);
-    key = v && v.salt === SALT ? v.key : null;
+    key = null;
+    try {
+      const v = await idbDo('readonly', s => s.get('k'));
+      // v.key: a CryptoKey saved by the earlier password page, still used where the browser reads it back
+      keyRead = !v ? 'none' : v.salt !== SALT ? 'other password' : v.raw ? 'ok' : v.key ? 'ok, old format' : 'unreadable';
+      if (v && v.salt === SALT) key = v.raw ? await crypto.subtle.importKey('raw', v.raw, 'AES-GCM', false, ['decrypt']) : v.key || null;
+    } catch (err) { keyRead = 'error ' + (err && err.name || err); }
   }
   return key;
+}
+async function status() {
+  const k = await getKey(true);
+  let files = 'not tried';
+  if (k) files = await readFile(k, 'index.html', true).then(b => b ? 'ok ' + b.byteLength : 'missing', err => 'error ' + (err && err.message || err));
+  return { worker: self.location.search, key: keyRead, files, lastError };
 }
 const forget = () => { key = null; index = null; return idbDo('readwrite', s => s.delete('k')).catch(() => {}); };
 
@@ -126,6 +142,7 @@ async function serve(req, url, rel) {
     if (nav && (await getIndex(k))[rel + '/index.html']) return Response.redirect(new URL(url.pathname + '/' + url.search, url).href, 301);
     return nav ? fetch(req) : new Response('Not found', { status: 404 });
   } catch (err) {
+    lastError = rel + ': ' + (err && err.message || err);
     if (err && err.name === 'OperationError') await forget(); // the saved key no longer opens the files
     if (nav) return fetch(req);
     return new Response(String(err), { status: 500 });
